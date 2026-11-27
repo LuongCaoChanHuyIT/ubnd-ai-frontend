@@ -232,18 +232,51 @@ export interface TasksOverview {
   effective_department?: DepartmentId | "ALL";
 }
 
+export type CanonicalRbacRole =
+  | "super_admin"
+  | "ward_admin"
+  | "agency_leader"
+  | "dept_head"
+  | "clerk"
+  | "specialist";
+
 export interface RbacUser {
   id: number;
   email: string;
   full_name: string;
   position: string;
   role: "owner" | "officer";
+  rbac_role?: CanonicalRbacRole;
+  agency_id?: string;
+  agency_name?: string;
   department_id: DepartmentId;
+  org_department_id?: string;
+  department_name?: string;
+  direct_leader_email?: string;
+  staff_code?: string;
+  phone?: string;
   private_repo_access: boolean;
   can_manage_docs?: boolean;
   can_approve_doc_requests?: boolean;
   can_manage_tasks?: boolean;
+  two_fa_enabled?: boolean;
+  telegram_linked?: boolean;
+  telegram_handle?: string;
+  home_launcher_mode?: boolean;
+  last_login_at?: string;
   active: boolean;
+  created_at: string;
+}
+
+export interface NotificationItem {
+  id: number;
+  recipient_email: string;
+  agency_id: string;
+  title: string;
+  body: string;
+  link_href: string;
+  category: string;
+  is_read: boolean;
   created_at: string;
 }
 
@@ -364,6 +397,12 @@ export class ApiError extends Error {
 export const LEGAL_DISCLAIMER_TEXT =
   "AI là công cụ hỗ trợ nghiệp vụ; cán bộ, công chức và người có thẩm quyền vẫn trực tiếp kiểm tra, quyết định và chịu trách nhiệm đối với nội dung sử dụng.";
 
+export const EMPTY_STATE_DISCLAIMER =
+  "Trợ lý AI dùng cho mục đích tham khảo. Vui lòng kiểm tra với văn bản gốc trước khi sử dụng.";
+
+export const COMPOSER_DISCLAIMER =
+  "Trợ lý AI có thể mắc lỗi. Vui lòng kiểm tra thông tin quan trọng trước khi sử dụng.";
+
 export function resolveClientApiBase(): string {
   const viteBase = (
     import.meta as { env?: Record<string, string | undefined> }
@@ -437,8 +476,25 @@ export function formatHttpErrorMessage(
       return "Dữ liệu bị trùng lặp hoặc xung đột trạng thái trên hệ thống (HTTP 409).";
     case 413:
       return "Kích thước tệp tải lên vượt quá giới hạn cho phép 10 MB (HTTP 413).";
+    case 429:
+      return "Yêu cầu vượt quá giới hạn tần suất tạm thời (HTTP 429). Vui lòng thử lại sau ít giây.";
+    case 502:
+    case 503:
+    case 504:
+      return `Máy chủ xử lý đang khởi động hoặc tạm thời gián đoạn kết nối (HTTP ${status}). Vui lòng thử lại.`;
     default:
       return `Lỗi kết nối dịch vụ nội bộ (HTTP ${status}).`;
+  }
+}
+
+async function parseJsonOrThrow502<T>(response: Response): Promise<T> {
+  try {
+    return (await response.json()) as T;
+  } catch {
+    throw new ApiError(
+      502,
+      "Máy chủ trả về phản hồi không đúng định dạng JSON chuẩn (HTTP 502).",
+    );
   }
 }
 
@@ -504,7 +560,7 @@ export async function apiRequest<T>(
     );
   }
 
-  return (await response.json()) as T;
+  return parseJsonOrThrow502<T>(response);
 }
 
 export async function uploadSessionFile(
@@ -562,7 +618,7 @@ export async function uploadSessionFile(
     );
   }
 
-  return (await response.json()) as SessionState;
+  return parseJsonOrThrow502<SessionState>(response);
 }
 
 export async function getSessionState(
@@ -663,7 +719,7 @@ export async function uploadOfficialDocAttachment(
       formatHttpErrorMessage(response.status, rawDetail),
     );
   }
-  return (await response.json()) as OfficialDoc;
+  return parseJsonOrThrow502<OfficialDoc>(response);
 }
 
 export async function fetchBinaryBlob(
@@ -770,4 +826,279 @@ export async function fetchBackendHello(options?: {
       latencyMs,
     };
   }
+}
+
+export interface AiNotebookSummary {
+  id: number;
+  title: string;
+  description: string;
+  owner_email: string;
+  agency_id: string;
+  department_id: string;
+  is_shared: boolean;
+  source_count: number;
+  table_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AiNotebookMessage {
+  id: number;
+  role: "user" | "assistant";
+  content: string;
+  citations?: { source_id: number; source_code: string; filename: string }[];
+  model_used?: string;
+  created_at?: string;
+}
+
+export interface KbFolderItem {
+  id: number;
+  parent_id: number | null;
+  name: string;
+  agency_id: string;
+  department_id: string;
+  created_at: string;
+}
+
+export interface ExtractedTableItem {
+  id: number;
+  document_id: number;
+  agency_id: string;
+  department_id: string;
+  source_title: string;
+  sheet_name: string;
+  headers: string[];
+  rows: string[][];
+  has_cumulative_warning: boolean;
+  warning_detail: string;
+  created_at: string;
+}
+
+export async function apiMultipartRequest<T>(
+  path: string,
+  form: FormData,
+  options?: { method?: string; baseUrl?: string },
+): Promise<T> {
+  const resolvedBase = (options?.baseUrl ?? resolveClientApiBase())
+    .trim()
+    .replace(/\/+$/, "");
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "X-Actor-Email":
+      typeof window !== "undefined" ? getActiveActorEmail() : "tsh.co@tshorg.vn",
+    "X-Tenant-Slug":
+      typeof window !== "undefined" ? getActiveTenantSlug() : "default",
+  };
+  if (typeof window !== "undefined") {
+    const tok = getActiveAuthToken();
+    if (tok) headers.Authorization = `Bearer ${tok}`;
+  }
+  const response = await fetch(`${resolvedBase}${path}`, {
+    method: options?.method ?? "POST",
+    headers,
+    body: form,
+  });
+  if (!response.ok) {
+    let rawDetail: unknown;
+    try {
+      const errJson = (await response.json()) as { detail?: unknown };
+      rawDetail = errJson?.detail;
+    } catch {
+      // ignore
+    }
+    throw new ApiError(
+      response.status,
+      formatHttpErrorMessage(response.status, rawDetail),
+    );
+  }
+  return parseJsonOrThrow502<T>(response);
+}
+
+export interface IncomingDocItem {
+  id: number;
+  arrival_number: number;
+  doc_number: string;
+  issued_date: string;
+  received_date: string;
+  doc_type: string;
+  issuer: string;
+  field_code: string;
+  title: string;
+  urgency: "thuong" | "khan" | "thuong_khan" | "hoa_toc";
+  security_level: "thuong" | "mat" | "toi_mat";
+  signer: string;
+  due_date: string;
+  status: string;
+  agency_id: string;
+  department_id: string;
+  assigned_to: string;
+  extracted_text: string;
+  attachments?: { name?: string; size?: number }[];
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OutgoingDocItem {
+  id: number;
+  issue_number: string;
+  doc_type: string;
+  title: string;
+  recipient: string;
+  urgency: "thuong" | "khan" | "thuong_khan" | "hoa_toc";
+  security_level: "thuong" | "mat" | "toi_mat";
+  signer: string;
+  status: "du_thao" | "cho_ky" | "hoan_thanh";
+  content: string;
+  agency_id: string;
+  department_id: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskV2Item {
+  id: number;
+  title: string;
+  description: string;
+  department_id: string;
+  assignee: string;
+  due_date: string;
+  priority: string;
+  status: string;
+  progress: number;
+  ref_doc_number: string;
+  agency_id: string;
+  workflow_stage: "moi_giao" | "dang_xu_ly" | "cho_duyet" | "da_xong";
+  my_role: "chu_tri" | "phoi_hop" | "duyet" | "theo_doi" | "giao_viec";
+  urgency: "thuong" | "khan" | "thuong_khan" | "hoa_toc";
+  coordinators: string[];
+  needs_reply_doc: boolean;
+  incoming_doc_id?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Nd30CatalogType {
+  slug: string;
+  doc_type: string;
+  symbol_hint: string;
+  category: string;
+  description: string;
+}
+
+export interface Nd30DraftItem {
+  id: number;
+  doc_slug: string;
+  doc_type: string;
+  title: string;
+  content: string;
+  agency_id: string;
+  department_id: string;
+  owner_email: string;
+  incoming_doc_id?: number | null;
+  outgoing_doc_id?: number | null;
+  audit_score: number;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SocioEconomicIndicator {
+  id: number;
+  code: string;
+  group_slug: string;
+  group_title: string;
+  name: string;
+  target_text: string;
+  actual_text: string;
+  progress_pct: number;
+  status: "vuot_ke_hoach" | "dat_ke_hoach" | "dang_thuc_hien" | "chua_co_so_lieu";
+  is_hero: boolean;
+  city_value_text: string;
+  ward_share_text: string;
+  note: string;
+  updated_at: string;
+}
+
+export interface OfficerWorkloadItem {
+  email: string;
+  full_name: string;
+  position: string;
+  rbac_role: string;
+  department_id: string;
+  agency_id: string;
+  active_tasks: number;
+  overdue_tasks: number;
+  sla_pct: number;
+  weekly_done: number;
+  load_status: "qua_tai" | "co_qua_han" | "on_dinh";
+}
+
+export interface CitizenFeedbackItem {
+  id: number;
+  code: string;
+  title: string;
+  neighborhood: string;
+  field_code: string;
+  severity: "khan" | "cao" | "trung_binh" | "thap";
+  status: "tiep_nhan" | "dang_xu_ly" | "da_xu_ly";
+  svg_x: number;
+  svg_y: number;
+  agency_id: string;
+  department_id: string;
+  satisfaction_score?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WardMeetingItem {
+  id: number;
+  title: string;
+  host_name: string;
+  room_name: string;
+  agency_id: string;
+  starts_at: string;
+  urgency_bucket: string;
+  status: string;
+  created_at: string;
+}
+
+export interface CommandCenterSnapshot {
+  period: string;
+  commune_name: string;
+  ai_briefing: string;
+  live_alerts: { severity: string; title: string; href: string }[];
+  north_star_kpis: {
+    key: string;
+    label: string;
+    display_value: string;
+    numeric_value: number;
+    trend_text: string;
+  }[];
+  hotspots: CitizenFeedbackItem[];
+  sla_trend_30d: { date: string; sla_pct: number }[];
+  pipeline_funnel: { stage: string; count: number }[];
+  field_volume: { field: string; count: number }[];
+  status_distribution: { name: string; value: number }[];
+  agency_matrix: {
+    agency_id: string;
+    agency_name: string;
+    total_tasks: number;
+    completed_tasks: number;
+    overdue_tasks: number;
+    sla_pct: number;
+  }[];
+  department_matrix: {
+    department_id: string;
+    department_name: string;
+    agency_id: string;
+    total_tasks: number;
+    completed_tasks: number;
+    overdue_tasks: number;
+    sla_pct: number;
+  }[];
+  top_workload_officers: OfficerWorkloadItem[];
+  trending_feedbacks: CitizenFeedbackItem[];
+  upcoming_meetings: WardMeetingItem[];
 }

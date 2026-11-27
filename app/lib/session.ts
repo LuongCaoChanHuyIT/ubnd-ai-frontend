@@ -65,14 +65,21 @@ export function parseServerCookies(cookieHeader: string | null | undefined): {
   return { actorEmail, tenantSlug, authToken };
 }
 
+function resolveSecureCookieSuffix(): string {
+  if (typeof window !== "undefined" && window.location?.protocol === "https:") {
+    return "; Secure";
+  }
+  return "";
+}
+
 function writeBrowserCookie(name: string, value: string): void {
   if (typeof document === "undefined") return;
-  document.cookie = `${name}=${encodeURIComponent(value)}; ${COOKIE_ATTRS}`;
+  document.cookie = `${name}=${encodeURIComponent(value)}; ${COOKIE_ATTRS}${resolveSecureCookieSuffix()}`;
 }
 
 function clearBrowserCookie(name: string): void {
   if (typeof document === "undefined") return;
-  document.cookie = `${name}=; ${CLEAR_COOKIE_ATTRS}`;
+  document.cookie = `${name}=; ${CLEAR_COOKIE_ATTRS}${resolveSecureCookieSuffix()}`;
 }
 
 export function buildScopedSessionKey(
@@ -308,4 +315,17 @@ export function getSavedAssistantMode(): SessionAssistantMode {
 export function setSavedAssistantMode(mode: SessionAssistantMode): void {
   if (typeof window === "undefined") return;
   window.sessionStorage.setItem(M01_MODE_KEY, mode);
+}
+
+export function sanitizeLoginNextPath(
+  rawNext: string | null | undefined,
+  defaultDeptId = "VP",
+): string {
+  const fallback = `/?dept=${encodeURIComponent(defaultDeptId.trim() || "VP")}`;
+  if (!rawNext) return fallback;
+  const trimmed = rawNext.trim();
+  if (!trimmed.startsWith("/")) return fallback;
+  if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) return fallback;
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) return fallback;
+  return trimmed;
 }

@@ -15,6 +15,7 @@ import {
   clearAuthSession,
   getActiveAuthToken,
   parseServerCookies,
+  sanitizeLoginNextPath,
   setAuthSession,
 } from "../app/lib/session.ts";
 import {
@@ -39,12 +40,15 @@ test("foldVietnamese and matchesVietnameseQuery handle đ/Đ and multi-tone stri
   assert.equal(matchesVietnameseQuery("Báo cáo thu chi", ""), true);
 });
 
-test("isSafeHttpUrl allows http/https and rejects javascript/data schemes", () => {
+test("isSafeHttpUrl allows http/https and rejects javascript/data schemes and hostless/angle-bracket URLs", () => {
   assert.equal(isSafeHttpUrl("https://vbpl.vn/tw/Pages/home.aspx"), true);
   assert.equal(isSafeHttpUrl("http://chinhphu.vn/van-ban"), true);
   assert.equal(isSafeHttpUrl(""), false);
   assert.equal(isSafeHttpUrl("javascript:alert(1)"), false);
   assert.equal(isSafeHttpUrl("data:text/html,<script>alert(1)</script>"), false);
+  assert.equal(isSafeHttpUrl("https://"), false);
+  assert.equal(isSafeHttpUrl("http:///"), false);
+  assert.equal(isSafeHttpUrl("https://example.com/<script>alert(1)</script>"), false);
 });
 
 test("parseServerCookies, auth token session helpers, and granular RBAC helpers evaluate permissions", () => {
@@ -145,4 +149,85 @@ test("DirectDocumentViewerDialog keys PDF blob effect on primitive IDs instead o
     viewerSrc,
     /\},\s*\[open,\s*target,\s*isPdfBinary/,
   );
+});
+
+test("NFD decomposed Vietnamese strings fold and match identically to NFC, and sanitizeLoginNextPath blocks open redirects", () => {
+  const nfc = "Nghị định 30/2020/NĐ-CP — Hộ tịch & Đất đai";
+  const nfd = nfc.normalize("NFD");
+  assert.notEqual(nfc, nfd);
+  assert.equal(foldVietnamese(nfd), foldVietnamese(nfc));
+  assert.equal(
+    matchesVietnameseQuery(nfd, "nghi dinh 30 ho tich dat dai"),
+    true,
+  );
+  assert.equal(
+    matchesVietnameseQuery(nfc, "Nghi\u0323 \u0111i\u0323nh 30 h\u00f4\u0323 ti\u0323ch".normalize("NFD")),
+    true,
+  );
+
+  assert.equal(sanitizeLoginNextPath("//evil.com", "VP"), "/?dept=VP");
+  assert.equal(sanitizeLoginNextPath("/\\evil.com", "KT"), "/?dept=KT");
+  assert.equal(sanitizeLoginNextPath("https://evil.com/phish", "VHXH"), "/?dept=VHXH");
+  assert.equal(sanitizeLoginNextPath("javascript:alert(1)", "NNMT"), "/?dept=NNMT");
+  assert.equal(sanitizeLoginNextPath("/path\r\nSet-Cookie: bad=1", "VP"), "/?dept=VP");
+  assert.equal(sanitizeLoginNextPath("", "KT"), "/?dept=KT");
+  assert.equal(
+    sanitizeLoginNextPath("/soan-thao-kiem-tra?dept=KT", "VP"),
+    "/soan-thao-kiem-tra?dept=KT",
+  );
+});
+
+test("Wave 24: browser cookies append Secure attribute on HTTPS origins and workspace-shell normalizes M07 active tab", () => {
+  const prevWin = (globalThis as Record<string, unknown>).window;
+  const prevDoc = (globalThis as Record<string, unknown>).document;
+  const writtenCookies: string[] = [];
+
+  try {
+    const store = new Map<string, string>();
+    (globalThis as Record<string, unknown>).window = {
+      location: { protocol: "https:" },
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+      dispatchEvent: () => true,
+    };
+    (globalThis as Record<string, unknown>).document = {
+      get cookie() {
+        return "";
+      },
+      set cookie(val: string) {
+        writtenCookies.push(val);
+      },
+    };
+
+    setAuthSession({
+      token: "https-tok.123",
+      actorEmail: "tsh.co@tshorg.vn",
+      tenantSlug: "default",
+    });
+    assert.ok(writtenCookies.length >= 1);
+    for (const c of writtenCookies) {
+      assert.match(c, /;\s*Secure\b/, `Expected Secure attribute on HTTPS cookie: ${c}`);
+    }
+
+    writtenCookies.length = 0;
+    clearAuthSession();
+    assert.ok(writtenCookies.length >= 1);
+    for (const c of writtenCookies) {
+      assert.match(c, /;\s*Secure\b/, `Expected Secure attribute when clearing HTTPS cookie: ${c}`);
+    }
+  } finally {
+    if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = prevWin;
+    if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+    else (globalThis as Record<string, unknown>).document = prevDoc;
+  }
+
+  const shellSrc = fs.readFileSync(
+    path.join(APP_DIR, "app/components/layout/workspace-shell.tsx"),
+    "utf-8",
+  );
+  assert.match(shellSrc, /normalizeAdminTab\(activeTabParam\)/);
 });

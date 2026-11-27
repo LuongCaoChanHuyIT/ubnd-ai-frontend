@@ -324,8 +324,110 @@ test("Anti-jitter & UI smoothness invariants: zero double-VT clash, stable scrol
 
   const btnSrc = fs.readFileSync(
     path.join(APP_DIR, "app/components/ui/button.tsx"),
-    "utf-8",
   );
-  assert.doesNotMatch(btnSrc, /\btransition-all\b/);
-  assert.match(btnSrc, /scale-\[0\.985\]/);
+  assert.doesNotMatch(btnSrc.toString("utf-8"), /\btransition-all\b/);
+  assert.match(btnSrc.toString("utf-8"), /scale-\[0\.985\]/);
+});
+
+test("Wave 7 WIG & WCAG 2.2 invariants: zero unlabeled Input/Textarea in workspace/routes, rel=noopener on all target=_blank links, explicit button types, and zero autoFocus", () => {
+  function walkTsx(dir: string): string[] {
+    if (!fs.existsSync(dir)) return [];
+    const out: string[] = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walkTsx(full));
+      else if (full.endsWith(".tsx")) out.push(full);
+    }
+    return out;
+  }
+
+  const allAppTsx = walkTsx(path.join(APP_DIR, "app"));
+  for (const file of allAppTsx) {
+    const rel = path.relative(APP_DIR, file);
+    const src = fs.readFileSync(file, "utf-8");
+
+    const blankLinks = src.match(/<a\b[^>]*target="_blank"[^>]*>/g) ?? [];
+    for (const tag of blankLinks) {
+      assert.match(
+        tag,
+        /rel="[^"]*\bnoopener\b[^"]*"/,
+        `${rel} has target="_blank" without rel="noopener": ${tag}`,
+      );
+    }
+  }
+
+  const featureTsx = [
+    ...walkTsx(path.join(APP_DIR, "app/routes")),
+    ...walkTsx(path.join(APP_DIR, "app/components/ai")),
+    ...walkTsx(path.join(APP_DIR, "app/components/executive")),
+    ...walkTsx(path.join(APP_DIR, "app/components/workspace")),
+    ...walkTsx(path.join(APP_DIR, "app/components/layout")),
+  ];
+
+  for (const file of featureTsx) {
+    const rel = path.relative(APP_DIR, file);
+    const src = fs.readFileSync(file, "utf-8");
+
+    assert.doesNotMatch(
+      src,
+      /\btransition-all\b/,
+      `${rel} must not use transition-all`,
+    );
+    assert.doesNotMatch(
+      src,
+      /"[^"\n]*\.\.\.[^"\n]*"/,
+      `${rel} must use typographic ellipsis (…) instead of ASCII ... in string literals`,
+    );
+  }
+
+  for (const kpiRoute of [
+    "exec-kt-xh.tsx",
+    "exec-command-center.tsx",
+    "exec-officer-workload.tsx",
+    "vb-cong-viec.tsx",
+    "vb-den-list.tsx",
+    "vb-di-list.tsx",
+    "vb-soan-thao-editor.tsx",
+    "kb-data-center.tsx",
+    "kb-review-queue.tsx",
+  ]) {
+    const src = fs.readFileSync(path.join(APP_DIR, "app/routes", kpiRoute), "utf-8");
+    assert.match(
+      src,
+      /\btabular-nums\b/,
+      `${kpiRoute} must use tabular-nums on numeric metrics/tables`,
+    );
+  }
+
+  for (const file of featureTsx) {
+    const rel = path.relative(APP_DIR, file);
+    const src = fs.readFileSync(file, "utf-8");
+
+    assert.doesNotMatch(
+      src,
+      /\bautoFocus\b/,
+      `${rel} must not use autoFocus (causes mobile keyboard jump & screen-reader disorientation)`,
+    );
+
+    const nativeBtns = src.match(/<button\b[^>]*>/g) ?? [];
+    for (const btn of nativeBtns) {
+      assert.match(
+        btn,
+        /\btype="(?:button|submit|reset)"/,
+        `${rel} has native <button> without explicit type attribute: ${btn}`,
+      );
+    }
+
+    const customInputs = src.match(/<(?:Input|Textarea)\b[\s\S]*?\/>/g) ?? [];
+    for (const inp of customInputs) {
+      const hasAccessibleBinding =
+        /\bid=/.test(inp) ||
+        /\baria-label=/.test(inp) ||
+        /\baria-labelledby=/.test(inp);
+      assert.ok(
+        hasAccessibleBinding,
+        `${rel} has <Input>/<Textarea> missing id or aria-label: ${inp.replace(/\s+/g, " ")}`,
+      );
+    }
+  }
 });
