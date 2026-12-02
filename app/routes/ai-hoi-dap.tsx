@@ -42,9 +42,14 @@ import {
   type WorkspaceOutletContext,
 } from "~/lib/api";
 import {
+  QUICK_AI_STARTERS,
   exportConversationMarkdown,
+  filterConversationsByQuery,
+  formatConversationStartLabel,
   groupConversationsByTime,
+  resolveDownloadFilename,
   resolveRightPaneMode,
+  shouldAutoCollapseHistory,
   splitCalcNotes,
   type AiConversationMeta,
   type AiFileEntry,
@@ -180,11 +185,15 @@ export default function AiHoiDapRoute() {
 
   const [historyOpen, setHistoryOpen] = useState(true);
   const [conversations, setConversations] = useState<AiConversationMeta[]>([]);
+  const [hasMoreConversations, setHasMoreConversations] = useState(false);
+  const [loadingMoreConversations, setLoadingMoreConversations] = useState(false);
+  const [searchingHistory, setSearchingHistory] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
   const [renamingConvId, setRenamingConvId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
 
   const [activeConv, setActiveConv] = useState<AiConversationMeta | null>(null);
+  const [loadingThread, setLoadingThread] = useState(() => Boolean(activeConvParam));
   const [files, setFiles] = useState<AiFileEntry[]>([]);
   const [filesExpanded, setFilesExpanded] = useState(false);
   const [messages, setMessages] = useState<AiMessageEntry[]>([]);
@@ -226,6 +235,22 @@ export default function AiHoiDapRoute() {
   const abortRef = useRef<AbortController | null>(null);
   const activePromptRef = useRef<string>("");
   const skipNextFetchForIdRef = useRef<string | null>(null);
+  const historySearchMountedRef = useRef(false);
+  const activeConvParamRef = useRef(activeConvParam);
+  activeConvParamRef.current = activeConvParam;
+  const streamRunSeqRef = useRef(0);
+  const historyToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const historyDrawerRef = useRef<HTMLElement | null>(null);
+
+  function resetStreamState() {
+    setBusy(false);
+    setPendingUserMessage(null);
+    setStreamingDelta("");
+    setStreamingReasoning("");
+    setStreamingReasoningMs(0);
+    setStreamingSteps([]);
+    setActiveRunId(null);
+  }
 
   const canApproveWork =
     outlet?.currentUser?.role === "owner" ||
@@ -241,21 +266,121 @@ export default function AiHoiDapRoute() {
     return null;
   }, [messages]);
 
-  async function refreshSidebarAndCards() {
+  async function refreshSidebarAndCards(queryText = historyQuery) {
+    const qs = new URLSearchParams({ limit: "50", offset: "0" });
+    if (queryText.trim()) qs.set("q", queryText.trim());
     const [convRes, cardRes] = await Promise.all([
-      apiRequest<{ conversations: AiConversationMeta[] }>("/api/ai/conversations"),
+      apiRequest<{ conversations: AiConversationMeta[]; has_more?: boolean }>(
+        `/api/ai/conversations?${qs.toString()}`,
+      ),
       apiRequest<{ cards: LiveTaskCard[] }>("/api/ai/live-task-cards"),
     ]);
     setConversations(convRes.conversations);
+    setHasMoreConversations(Boolean(convRes.has_more));
     setTaskCards(cardRes.cards);
   }
 
   useEffect(() => {
-    void refreshSidebarAndCards().catch(() => {});
+    void refreshSidebarAndCards("").catch(() => {});
+    if (typeof window !== "undefined" && shouldAutoCollapseHistory(window.innerWidth, false)) {
+      setHistoryOpen(false);
+    }
   }, []);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => {
+      if (shouldAutoCollapseHistory(window.innerWidth, artifactOpen || workPanelOpen)) {
+        setHistoryOpen(false);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [artifactOpen, workPanelOpen]);
+
+  useEffect(() => {
+    if (!historyOpen || typeof window === "undefined" || window.innerWidth >= 1024) return;
+    const prevFocus = document.activeElement as HTMLElement | null;
+    historyDrawerRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setHistoryOpen(false);
+        historyToggleBtnRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (prevFocus && typeof prevFocus.focus === "function" && document.contains(prevFocus)) {
+        prevFocus.focus();
+      }
+    };
+  }, [historyOpen]);
+
+  useEffect(() => {
+    if (!historySearchMountedRef.current) {
+      historySearchMountedRef.current = true;
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      setSearchingHistory(true);
+      const qs = new URLSearchParams({ limit: "50", offset: "0" });
+      if (historyQuery.trim()) qs.set("q", historyQuery.trim());
+      void apiRequest<{ conversations: AiConversationMeta[]; has_more?: boolean }>(
+        `/api/ai/conversations?${qs.toString()}`,
+      )
+        .then((res) => {
+          if (!cancelled) {
+            setConversations(res.conversations);
+            setHasMoreConversations(Boolean(res.has_more));
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setSearchingHistory(false);
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [historyQuery]);
+
+  async function handleLoadMoreConversations() {
+    if (loadingMoreConversations || !hasMoreConversations) return;
+    setLoadingMoreConversations(true);
+    try {
+      const qs = new URLSearchParams({
+        limit: "50",
+        offset: String(conversations.length),
+      });
+      if (historyQuery.trim()) qs.set("q", historyQuery.trim());
+      const res = await apiRequest<{ conversations: AiConversationMeta[]; has_more?: boolean }>(
+        `/api/ai/conversations?${qs.toString()}`,
+      );
+      setConversations((prev) => {
+        const seen = new Set(prev.map((p) => p.public_id));
+        const extra = res.conversations.filter((item) => !seen.has(item.public_id));
+        return [...prev, ...extra];
+      });
+      setHasMoreConversations(Boolean(res.has_more));
+    } catch {
+      // ignore pagination failure
+    } finally {
+      setLoadingMoreConversations(false);
+    }
+  }
+
+  useEffect(() => {
     if (!activeConvParam) {
+      streamRunSeqRef.current += 1;
+      abortRef.current?.abort();
+      resetStreamState();
+      setEditingMsgId(null);
+      setAirGappedMode(false);
+      setSensitiveMode(false);
+      setLoadingThread(false);
       setActiveConv(null);
       setMessages([]);
       setFiles([]);
@@ -268,9 +393,18 @@ export default function AiHoiDapRoute() {
     }
     if (skipNextFetchForIdRef.current === activeConvParam) {
       skipNextFetchForIdRef.current = null;
+      setLoadingThread(false);
       return;
     }
-    // Switching conversations: clear stale right-pane context before loading the selected thread
+    // Switching conversations: abort active stream, reset draft/mode state, and show skeleton while loading
+    streamRunSeqRef.current += 1;
+    abortRef.current?.abort();
+    resetStreamState();
+    setEditingMsgId(null);
+    setAirGappedMode(false);
+    setLoadingThread(true);
+    setMessages([]);
+    setFiles([]);
     setActiveArtifact(null);
     setArtifactOpen(false);
     setArtifactExpanded(false);
@@ -298,6 +432,9 @@ export default function AiHoiDapRoute() {
           setFiles([]);
           setMessages([]);
         }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingThread(false);
       });
     return () => {
       cancelled = true;
@@ -316,6 +453,13 @@ export default function AiHoiDapRoute() {
     setArtifactOpen(next.artifactOpen);
     setWorkPanelOpen(next.workOpen);
     if (!next.artifactOpen) setArtifactExpanded(false);
+    if (
+      (next.artifactOpen || next.workOpen) &&
+      typeof window !== "undefined" &&
+      shouldAutoCollapseHistory(window.innerWidth, true)
+    ) {
+      setHistoryOpen(false);
+    }
   }
 
   function handleOpenArtifact(art: ChatArtifactMeta) {
@@ -350,7 +494,9 @@ export default function AiHoiDapRoute() {
   }
 
   function handleStartNewConversation(nextSensitive = false) {
+    streamRunSeqRef.current += 1;
     abortRef.current?.abort();
+    resetStreamState();
     setActiveConv(null);
     setMessages([]);
     setFiles([]);
@@ -360,6 +506,9 @@ export default function AiHoiDapRoute() {
     openRightPane("close");
     setSensitiveMode(nextSensitive);
     if (!nextSensitive) setAirGappedMode(false);
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setHistoryOpen(false);
+    }
     const next = new URLSearchParams(searchParams);
     next.delete("id");
     setSearchParams(next);
@@ -457,6 +606,7 @@ export default function AiHoiDapRoute() {
     const text = (customPrompt ?? input).trim();
     if ((!text && !regenerateLast) || busy) return;
 
+    const mySeq = ++streamRunSeqRef.current;
     setBusy(true);
     setStatusNote(null);
     setStreamingReasoning("");
@@ -477,6 +627,7 @@ export default function AiHoiDapRoute() {
 
     try {
       const cid = await ensureConversationId();
+      if (streamRunSeqRef.current !== mySeq) return;
       const base = resolveClientApiBase();
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
@@ -524,12 +675,14 @@ export default function AiHoiDapRoute() {
       } | null = null;
 
       while (true) {
+        if (streamRunSeqRef.current !== mySeq) break;
         const { value, done } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const blocks = buffer.split("\n\n");
         buffer = blocks.pop() ?? "";
         for (const block of blocks) {
+          if (streamRunSeqRef.current !== mySeq) break;
           const lines = block.split("\n");
           let evName = "message";
           let dataRaw = "";
@@ -560,6 +713,10 @@ export default function AiHoiDapRoute() {
         }
       }
 
+      if (streamRunSeqRef.current !== mySeq || (activeConvParamRef.current && activeConvParamRef.current !== cid)) {
+        return;
+      }
+
       if (donePayload) {
         const finalData = donePayload;
         startTransition(() => {
@@ -577,6 +734,9 @@ export default function AiHoiDapRoute() {
           files: AiFileEntry[];
           messages: AiMessageEntry[];
         }>(`/api/ai/conversations/${encodeURIComponent(cid)}`);
+        if (streamRunSeqRef.current !== mySeq || (activeConvParamRef.current && activeConvParamRef.current !== cid)) {
+          return;
+        }
         setActiveConv(detail.conversation);
         setMessages(detail.messages);
         setFiles(detail.files);
@@ -584,16 +744,23 @@ export default function AiHoiDapRoute() {
       await refreshSidebarAndCards();
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
+        if (streamRunSeqRef.current === mySeq) {
+          resetStreamState();
+        }
         return;
       }
-      setPendingUserMessage(null);
-      setStreamingDelta("");
-      if (!customPrompt && text) setInput(text);
-      setStatusNote(err instanceof Error ? err.message : "Không thể gửi câu hỏi.");
+      if (streamRunSeqRef.current === mySeq) {
+        setPendingUserMessage(null);
+        setStreamingDelta("");
+        if (!customPrompt && text) setInput(text);
+        setStatusNote(err instanceof Error ? err.message : "Không thể gửi câu hỏi.");
+      }
     } finally {
-      abortRef.current = null;
-      setBusy(false);
-      setActiveRunId(null);
+      if (streamRunSeqRef.current === mySeq) {
+        abortRef.current = null;
+        setBusy(false);
+        setActiveRunId(null);
+      }
     }
   }
 
@@ -651,6 +818,41 @@ export default function AiHoiDapRoute() {
       { method: "DELETE" },
     );
     setFiles((prev) => prev.filter((f) => f.id !== fileId));
+  }
+
+  async function handleDownloadFile(file: AiFileEntry) {
+    if (!activeConv) return;
+    try {
+      const base = resolveClientApiBase().replace(/\/+$/, "");
+      const headers: Record<string, string> = {
+        "X-Actor-Email": getActiveActorEmail(),
+        "X-Tenant-Slug": getActiveTenantSlug(),
+      };
+      const tok = getActiveAuthToken();
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+      const res = await fetch(
+        `${base}/api/ai/conversations/${encodeURIComponent(activeConv.public_id)}/files/${file.id}/download`,
+        { method: "GET", headers },
+      );
+      if (!res.ok) {
+        throw new Error("Không tải được tệp đính kèm.");
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = resolveDownloadFilename(
+        res.headers.get("content-disposition"),
+        res.headers.get("content-type"),
+        file.filename || `tep-${file.id}`,
+      );
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : "Không tải được tệp đính kèm.");
+    }
   }
 
   async function handleSubmitFeedback(
@@ -711,16 +913,15 @@ export default function AiHoiDapRoute() {
     setStatusNote(`Đã lưu bản thảo phiên bản v${updated.version_no}.`);
   }
 
-  const filteredConversations = conversations.filter((c) => {
-    const kw = historyQuery.trim().toLowerCase();
-    return !kw || c.title.toLowerCase().includes(kw);
-  });
+  const filteredConversations = filterConversationsByQuery(conversations, historyQuery);
   const groupedConversations = groupConversationsByTime(filteredConversations);
   const streamingParsed = splitCalcNotes(streamingDelta, true);
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-[#F9FAFB]">
       <input
+        id="hoi-dap-file-upload"
+        name="files"
         ref={fileInputRef}
         type="file"
         multiple
@@ -744,21 +945,45 @@ export default function AiHoiDapRoute() {
 
       {/* Pane 1: Conversation History Sidebar */}
       {historyOpen && (
-        <aside className="flex w-72 shrink-0 flex-col border-r border-[#E5E7EB] bg-[#F3F4F6] h-full">
+        <>
+          <button
+            type="button"
+            aria-label="Đóng lịch sử hội thoại"
+            onClick={() => setHistoryOpen(false)}
+            className="fixed inset-0 z-20 bg-black/30 lg:hidden"
+          />
+          <aside
+            ref={historyDrawerRef}
+            tabIndex={-1}
+            aria-label="Lịch sử hội thoại"
+            className="fixed inset-y-0 left-0 z-30 flex w-72 shrink-0 flex-col border-r border-[#E5E7EB] bg-[#F3F4F6] h-full shadow-xl focus:outline-none lg:static lg:z-auto lg:shadow-none"
+          >
           <div className="p-3 space-y-2.5 border-b border-[#E5E7EB]">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => handleStartNewConversation(false)}
-              className="h-9 w-full justify-start gap-2 rounded-lg border-[#E5E7EB] bg-white text-[13px] font-medium text-[#111827] hover:border-[#004B8F]/40"
-            >
-              <MessageSquarePlus aria-hidden="true" className="h-4 w-4 text-[#004B8F]" />
-              Cuộc trò chuyện mới
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => handleStartNewConversation(false)}
+                className="h-9 flex-1 justify-start gap-2 rounded-lg border-[#E5E7EB] bg-white text-[13px] font-medium text-[#111827] hover:border-[#004B8F]/40"
+              >
+                <MessageSquarePlus aria-hidden="true" className="h-4 w-4 text-[#004B8F]" />
+                Cuộc trò chuyện mới
+              </Button>
+              <button
+                type="button"
+                aria-label="Đóng lịch sử hội thoại"
+                onClick={() => setHistoryOpen(false)}
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#E5E7EB] bg-white text-[#4B5563] hover:bg-[#F3F4F6] lg:hidden"
+              >
+                <X aria-hidden="true" className="h-4 w-4" />
+              </button>
+            </div>
 
             <div className="relative">
               <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-[#6B7280]" />
               <Input
+                id="hoi-dap-history-search"
+                name="history_query"
                 aria-label="Tìm cuộc trò chuyện"
                 value={historyQuery}
                 onChange={(e) => setHistoryQuery(e.target.value)}
@@ -775,6 +1000,8 @@ export default function AiHoiDapRoute() {
                   Phiên nhạy cảm (RAM)
                 </span>
                 <input
+                  id="hoi-dap-sensitive-mode"
+                  name="sensitive_mode"
                   type="checkbox"
                   checked={sensitiveMode}
                   onChange={(e) => handleStartNewConversation(e.target.checked)}
@@ -787,6 +1014,8 @@ export default function AiHoiDapRoute() {
                     Chế độ Mật (Nội bộ)
                   </span>
                   <input
+                    id="hoi-dap-airgapped-mode"
+                    name="air_gapped_mode"
                     type="checkbox"
                     checked={airGappedMode}
                     onChange={(e) => setAirGappedMode(e.target.checked)}
@@ -797,9 +1026,11 @@ export default function AiHoiDapRoute() {
           </div>
 
           <div className="flex-1 overflow-y-auto px-2 py-2.5 space-y-3">
-            {groupedConversations.length === 0 ? (
+            {searchingHistory ? (
+              <p className="px-3 py-4 text-center text-xs text-[#6B7280]">Đang tìm…</p>
+            ) : groupedConversations.length === 0 ? (
               <p className="px-3 py-6 text-center text-xs text-[#6B7280]">
-                Chưa có lịch sử hội thoại
+                {historyQuery.trim() ? "Không tìm thấy cuộc trò chuyện phù hợp." : "Chưa có lịch sử hội thoại"}
               </p>
             ) : (
               groupedConversations.map((grp) => (
@@ -823,6 +1054,8 @@ export default function AiHoiDapRoute() {
                         {isRenaming ? (
                           <div className="flex flex-1 items-center gap-1">
                             <Input
+                              id={`rename-conv-${c.public_id}`}
+                              name="conversation_title"
                               aria-label="Nhập tên mới cho cuộc trò chuyện"
                               value={renameDraft}
                               onChange={(e) => setRenameDraft(e.target.value)}
@@ -853,12 +1086,23 @@ export default function AiHoiDapRoute() {
                                 const next = new URLSearchParams(searchParams);
                                 next.set("id", c.public_id);
                                 setSearchParams(next);
+                                if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                                  setHistoryOpen(false);
+                                }
                               }}
                               className="min-w-0 flex-1 text-left"
                             >
-                              <p className="truncate">{c.title}</p>
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {busy && activeConv?.public_id === c.public_id && (
+                                  <span
+                                    aria-label="Đang tạo phản hồi"
+                                    className="h-2 w-2 shrink-0 rounded-full bg-emerald-500 animate-pulse"
+                                  />
+                                )}
+                                <p className="truncate">{c.title}</p>
+                              </div>
                               <p className="text-[11px] font-normal text-[#6B7280] tabular-nums">
-                                Bắt đầu {(c.created_at || c.updated_at).slice(5, 16).replace("T", " ")}
+                                {formatConversationStartLabel(c.created_at || c.updated_at)}
                               </p>
                             </button>
 
@@ -898,8 +1142,23 @@ export default function AiHoiDapRoute() {
                 </div>
               ))
             )}
+            {hasMoreConversations && (
+              <div className="pt-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={loadingMoreConversations}
+                  onClick={() => void handleLoadMoreConversations()}
+                  className="h-8 w-full rounded-lg border-[#E5E7EB] bg-white text-xs text-[#4B5563] hover:text-[#111827]"
+                >
+                  {loadingMoreConversations ? "Đang tải…" : "Xem thêm"}
+                </Button>
+              </div>
+            )}
           </div>
         </aside>
+        </>
       )}
 
       {/* Pane 2: Main Chat Pane */}
@@ -916,11 +1175,23 @@ export default function AiHoiDapRoute() {
         <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#E5E7EB] bg-white px-4">
           <div className="flex items-center gap-2 min-w-0">
             <Button
+              ref={historyToggleBtnRef}
               type="button"
               variant="ghost"
               size="icon"
               aria-label={historyOpen ? "Ẩn lịch sử" : "Hiện lịch sử"}
-              onClick={() => setHistoryOpen((v) => !v)}
+              onClick={() => {
+                const nextOpen = !historyOpen;
+                if (
+                  nextOpen &&
+                  (artifactOpen || workPanelOpen) &&
+                  typeof window !== "undefined" &&
+                  shouldAutoCollapseHistory(window.innerWidth, true)
+                ) {
+                  openRightPane("close");
+                }
+                setHistoryOpen(nextOpen);
+              }}
               className="h-8 w-8 text-[#4B5563]"
             >
               {historyOpen ? (
@@ -929,9 +1200,16 @@ export default function AiHoiDapRoute() {
                 <PanelLeftOpen aria-hidden="true" className="h-4 w-4" />
               )}
             </Button>
-            <span className="text-sm font-semibold text-[#111827] truncate">
-              {activeConv ? activeConv.title : "Trợ lý AI"}
-            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-[#111827] truncate">
+                {activeConv ? activeConv.title : "Trợ lý AI"}
+              </p>
+              {activeConv && (
+                <p className="text-[11px] text-[#6B7280] tabular-nums truncate">
+                  {formatConversationStartLabel(activeConv.created_at || activeConv.updated_at)}
+                </p>
+              )}
+            </div>
             {sensitiveMode && (
               <Badge className="bg-amber-100 text-[#A16207] border border-amber-300 text-[10.5px]">
                 Phiên nhạy cảm · Không lưu DB
@@ -1051,7 +1329,21 @@ export default function AiHoiDapRoute() {
           }}
           className="flex-1 overflow-y-auto [scrollbar-gutter:stable] px-4 sm:px-6 py-6 flex flex-col"
         >
-          {messages.length === 0 && !pendingUserMessage ? (
+          {loadingThread ? (
+            <div
+              role="status"
+              aria-label="Đang tải cuộc trò chuyện…"
+              className="mx-auto w-full max-w-3xl space-y-4 py-4"
+            >
+              <div className="ml-auto h-12 w-2/3 rounded-2xl bg-[#E5E7EB]/70 animate-pulse" />
+              <div className="h-28 w-full rounded-2xl border border-[#E5E7EB] bg-white p-4 space-y-2.5">
+                <div className="h-3.5 w-1/3 rounded bg-[#E5E7EB] animate-pulse" />
+                <div className="h-3 w-full rounded bg-[#F3F4F6] animate-pulse" />
+                <div className="h-3 w-4/5 rounded bg-[#F3F4F6] animate-pulse" />
+              </div>
+              <p className="text-center text-xs text-[#6B7280]">Đang tải cuộc trò chuyện…</p>
+            </div>
+          ) : messages.length === 0 && !pendingUserMessage ? (
             <div className="my-auto mx-auto w-full max-w-3xl space-y-6">
               <div className="space-y-1.5">
                 <h1 className="text-[28px] sm:text-[32px] font-bold tracking-tight text-[#111827]">
@@ -1088,6 +1380,21 @@ export default function AiHoiDapRoute() {
                     <p className="text-xs text-[#4B5563] leading-relaxed">
                       {card.description}
                     </p>
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-[#6B7280]">Tác vụ nhanh:</span>
+                {QUICK_AI_STARTERS.map((starter) => (
+                  <button
+                    key={starter.key}
+                    type="button"
+                    onClick={() => void handleSend(starter.prompt)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E7EB] bg-white px-3 py-1 text-xs font-medium text-[#111827] transition-colors hover:border-[#004B8F]/50 hover:bg-[#EBF4FC]/50 hover:text-[#004B8F]"
+                  >
+                    <Sparkles aria-hidden="true" className="h-3 w-3 text-[#004B8F]" />
+                    {starter.label}
                   </button>
                 ))}
               </div>
@@ -1455,6 +1762,15 @@ export default function AiHoiDapRoute() {
                             </button>
                             <button
                               type="button"
+                              aria-label={`Tải tệp ${f.filename}`}
+                              onClick={() => void handleDownloadFile(f)}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#E5E7EB] px-2 py-0.5 text-[11px] font-medium text-[#374151] hover:bg-[#F3F4F6]"
+                            >
+                              <Download aria-hidden="true" className="h-3 w-3" />
+                              Tải tệp
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => void handleRemoveFile(f.id)}
                               className="rounded-md px-2 py-0.5 text-[11px] text-[#B91C1C] hover:bg-rose-50"
                             >
@@ -1488,6 +1804,7 @@ export default function AiHoiDapRoute() {
             <div className="rounded-2xl border border-[#E5E7EB] bg-white p-3 shadow-sm focus-within:border-[#004B8F]/60 focus-within:ring-2 focus-within:ring-[#CFE3F7]">
               <Textarea
                 id="hoi-dap-composer"
+                name="prompt"
                 aria-label="Soạn câu hỏi"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -1546,9 +1863,11 @@ export default function AiHoiDapRoute() {
               </div>
             </div>
 
-            <p className="text-center text-[11.5px] text-[#6B7280]">
-              {COMPOSER_DISCLAIMER}
-            </p>
+            {(messages.length > 0 || Boolean(pendingUserMessage)) && (
+              <p className="text-center text-[11.5px] text-[#6B7280]">
+                {COMPOSER_DISCLAIMER}
+              </p>
+            )}
           </div>
         </div>
       </div>
